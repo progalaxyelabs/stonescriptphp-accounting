@@ -1,0 +1,105 @@
+-- TEST 03: the posting functions apps call - sale, credit note, purchase (incl. RCM), purchase return,
+-- expense, receipt, payment - and the GST split taken from the caller's tax lines.
+\ir lib/helpers.psql
+SELECT accounting_ensure_setup();
+
+-- 1. intra-state credit sale, 18% GST split by the caller: 1000 + CGST 90 + SGST 90 = 1180
+SELECT pg_temp.t_eqt((accounting_post_sale_invoice('INV-1', '2025-06-01',
+    '[{"taxable":"1000.00","cgst":"90.00","sgst":"90.00"}]', 'Ravi Stores', 'C-1', 'sundry_debtors', 0, 1180, NULL, 'u1')::JSONB)->>'status',
+    'posted', 'sale invoice posted');
+SELECT pg_temp.t_eq(pg_temp.bal('sundry_debtors'), 1180, 'debtors debited with the invoice total');
+SELECT pg_temp.t_eq(pg_temp.bal('sales'), -1000, 'sales credited with the taxable value');
+SELECT pg_temp.t_eq(pg_temp.bal('output_cgst'), -90, 'output CGST credited');
+SELECT pg_temp.t_eq(pg_temp.bal('output_sgst'), -90, 'output SGST credited');
+SELECT pg_temp.t_assert((SELECT party_name = 'Ravi Stores' AND party_id = 'C-1' AND party_type = 'customer'
+                           FROM accounting_journal_lines WHERE account_id = (SELECT id FROM accounting_accounts WHERE system_key = 'sundry_debtors')),
+                        'customer recorded on the debtors line');
+SELECT pg_temp.t_eqt((SELECT voucher_type FROM accounting_journal_entries WHERE source_id = 'INV-1'), 'sale', 'voucher type sale');
+
+-- 2. inter-state sale with two rates, a service line to its own income account, and round off
+--    5% on 100 (IGST 5) + 18% on 200.50 (IGST 36.09) + service 50 (IGST 9) = 400.59; round off -0.59 -> 400.00
+SELECT accounting_post_sale_invoice('INV-2', '2025-06-02',
+    '[{"taxable":"100","igst":"5"},{"taxable":"200.50","igst":"36.09"},{"taxable":"50","igst":"9","account":"service_income"}]',
+    'Delhi Traders', 'C-2', 'sundry_debtors', -0.59, 400.00);
+SELECT pg_temp.t_eq(pg_temp.bal('output_igst'), -50.09, 'output IGST from the caller''s lines');
+SELECT pg_temp.t_eq(pg_temp.bal('service_income'), -50, 'service line to its own income account');
+SELECT pg_temp.t_eq(pg_temp.bal('round_off'), 0.59, 'negative round off debited');
+SELECT pg_temp.t_eq((SELECT count(*) FROM accounting_journal_lines l JOIN accounting_journal_entries e ON e.id = l.entry_id
+                      WHERE e.source_id = 'INV-2' AND l.account_id = (SELECT id FROM accounting_accounts WHERE system_key = 'sales')), 1,
+                    'lines on the same account are merged');
+
+-- 3. a counter cash sale (paid on the spot) with positive round off
+SELECT accounting_post_sale_invoice('BILL-3', '2025-06-03', '[{"taxable":"84.75","cgst":"7.63","sgst":"7.63"}]', NULL, NULL, 'cash', -0.01, 100.00);
+SELECT pg_temp.t_eq(pg_temp.bal('cash'), 100, 'cash sale goes straight to cash');
+SELECT accounting_post_sale_invoice('BILL-4', '2025-06-03', '[{"taxable":"99.60"}]', NULL, NULL, 'cash', 0.40, 100.00);
+SELECT pg_temp.t_eq(pg_temp.bal('round_off'), 0.59 + 0.01 - 0.40, 'positive round off credited');
+
+-- validation of the caller's GST lines
+SELECT pg_temp.t_expect($$SELECT accounting_post_sale_invoice('BAD-1', '2025-06-04', '[{"taxable":"100","cgst":"9","sgst":"9"}]', NULL, NULL, 'sundry_debtors', 0, 120)$$, 'BK007', 'total mismatch with the document refused');
+SELECT pg_temp.t_expect($$SELECT accounting_post_sale_invoice('BAD-2', '2025-06-04', '[{"taxable":"100","cgst":"9","igst":"18"}]')$$, 'BK006', 'IGST with CGST on one line refused');
+SELECT pg_temp.t_expect($$SELECT accounting_post_sale_invoice('BAD-3', '2025-06-04', '[]')$$, 'BK006', 'no lines refused');
+SELECT pg_temp.t_expect($$SELECT accounting_post_sale_invoice('BAD-4', '2025-06-04', '[{"taxable":"0"}]')$$, 'BK006', 'zero-value invoice refused');
+SELECT pg_temp.t_expect($$SELECT accounting_post_sale_invoice('BAD-5', '2025-06-04', '[{"taxable":"100","reverse_charge":true}]')$$, 'BK006', 'reverse charge on a sale refused');
+SELECT pg_temp.t_expect($$SELECT accounting_post_sale_invoice('BAD-6', '2025-06-04', '[{"taxable":"100.001"}]')$$, 'BK006', 'three-decimal taxable refused');
+SELECT pg_temp.t_expect($$SELECT accounting_post_sale_invoice('BAD-7', '2025-06-04', '[{"taxable":"100"}]', NULL, NULL, 'sundry_debtors', 0, NULL, NULL, NULL, 'depreciation_run')$$, 'BK006', 'reserved source type refused');
+SELECT pg_temp.t_expect($$SELECT accounting_post_purchase_bill('BAD-8', '2025-06-04', '[{"taxable":"100","igst":"5","reverse_charge":"yes"}]')$$, 'BK006', 'reverse_charge must be a JSON boolean');
+SELECT pg_temp.t_expect($$SELECT accounting_post_sale_invoice('BAD-9', '2025-06-04', '[{"taxable":"1,000"}]')$$, 'BK006', 'formatted amount refused');
+SELECT pg_temp.t_expect($$SELECT accounting_post_sale_invoice('BAD-10', '2025-06-04', '["100"]')$$, 'BK006', 'a line that is not an object refused');
+SELECT pg_temp.t_assert(NOT EXISTS (SELECT 1 FROM accounting_journal_entries WHERE source_id LIKE 'BAD-%'), 'nothing posted for refused documents');
+
+-- 4. receipt against the invoice (UPI into the bank)
+SELECT accounting_post_receipt('RCPT-1', '2025-06-10', 1180, 'bank', 'sundry_debtors', 'Ravi Stores', 'C-1');
+SELECT pg_temp.t_eq(pg_temp.bal('bank'), 1180, 'bank debited by the receipt');
+SELECT pg_temp.t_eq((SELECT balance FROM accounting_party_balances('sundry_debtors') WHERE party_id = 'C-1'), 0, 'Ravi Stores fully paid');
+SELECT pg_temp.t_eq((SELECT balance FROM accounting_party_balances('sundry_debtors') WHERE party_id = 'C-2'), 400, 'Delhi Traders still owes 400');
+SELECT pg_temp.t_expect($$SELECT accounting_post_receipt('RCPT-0', '2025-06-10', 0)$$, 'BK006', 'zero receipt refused');
+
+-- 5. credit note (sales return of 100 + 18% intra-state) refunded in cash
+SELECT accounting_post_sale_credit_note('CN-1', '2025-06-12', '[{"taxable":"100","cgst":"9","sgst":"9"}]', 'Delhi Traders', 'C-2', 'sundry_debtors', 0, 118);
+SELECT pg_temp.t_eq(pg_temp.bal('sales_returns'), 100, 'sales returns debited');
+SELECT pg_temp.t_eq(pg_temp.bal('output_cgst'), -90 - 7.63 + 9, 'output CGST reduced by the credit note');
+SELECT pg_temp.t_eq((SELECT balance FROM accounting_party_balances() WHERE party_id = 'C-2'), 282, 'credit note reduces the customer balance');
+
+-- 6. purchase bill on credit (5% intra-state, 2,000) and RCM on a GTA freight bill (5% IGST on 1,000, RCM)
+SELECT accounting_post_purchase_bill('PB-1', '2025-06-05', '[{"taxable":"2000","cgst":"50","sgst":"50"}]', 'Pharma Dist', 'S-1', 'sundry_creditors', 0, 2100);
+SELECT accounting_post_purchase_bill('PB-2', '2025-06-06', '[{"taxable":"1000","igst":"50","reverse_charge":true,"account":"freight_inward"}]', 'Lorry Co', 'S-2', 'sundry_creditors', 0, 1000);
+SELECT pg_temp.t_eq(pg_temp.bal('purchases'), 2000, 'purchases debited');
+SELECT pg_temp.t_eq(pg_temp.bal('input_cgst'), 50, 'input CGST debited');
+SELECT pg_temp.t_eq(pg_temp.bal('input_igst'), 50, 'RCM IGST taken as input credit');
+SELECT pg_temp.t_eq(pg_temp.bal('gst_rcm_payable'), -50, 'RCM IGST payable by the buyer');
+SELECT pg_temp.t_eq(pg_temp.bal('freight_inward'), 1000, 'freight inward debited');
+SELECT pg_temp.t_eq((SELECT balance FROM accounting_party_balances('sundry_creditors') WHERE party_id = 'S-2'), -1000, 'RCM supplier is owed the taxable value only');
+
+-- 7. purchase return (debit note) of 200 + 5%
+SELECT accounting_post_purchase_return('DN-1', '2025-06-07', '[{"taxable":"200","cgst":"5","sgst":"5"}]', 'Pharma Dist', 'S-1', 'sundry_creditors', 0, 210);
+SELECT pg_temp.t_eq(pg_temp.bal('purchase_returns'), -200, 'purchase returns credited');
+SELECT pg_temp.t_eq(pg_temp.bal('input_cgst'), 45, 'input CGST reversed by the debit note');
+SELECT pg_temp.t_eq((SELECT balance FROM accounting_party_balances('sundry_creditors') WHERE party_id = 'S-1'), -1890, 'supplier balance after the return');
+
+-- 8. payment to the supplier from the bank
+SELECT accounting_post_payment('PAY-1', '2025-06-15', 1890, 'bank', 'sundry_creditors', 'Pharma Dist', 'S-1');
+SELECT pg_temp.t_eq((SELECT balance FROM accounting_party_balances('sundry_creditors') WHERE party_id = 'S-1'), 0, 'supplier settled');
+SELECT pg_temp.t_eq(pg_temp.bal('bank'), 1180 - 1890, 'bank credited by the payment');
+
+-- 9. expenses: rent paid in cash (no GST), electricity with GST from the bank, an unpaid professional fee
+SELECT accounting_post_expense('EXP-1', '2025-06-20', '[{"taxable":"15000","account":"rent"}]');
+SELECT accounting_post_expense('EXP-2', '2025-06-21', '[{"taxable":"1000","cgst":"90","sgst":"90","account":"electricity"}]', 'bank', 'BESCOM');
+SELECT accounting_post_expense('EXP-3', '2025-06-22', '[{"taxable":"5000","account":"professional_fees"}]', 'sundry_creditors', 'CA Firm', 'S-9');
+SELECT pg_temp.t_eq(pg_temp.bal('rent'), 15000, 'rent expense');
+SELECT pg_temp.t_eq(pg_temp.bal('electricity'), 1000, 'electricity expense');
+SELECT pg_temp.t_eq(pg_temp.bal('input_cgst'), 45 + 90, 'input CGST on the expense');
+SELECT pg_temp.t_eq(pg_temp.bal('cash'), 200 - 15000, 'rent paid from cash');
+SELECT pg_temp.t_eq((SELECT balance FROM accounting_party_balances('sundry_creditors') WHERE party_id = 'S-9'), -5000, 'unpaid expense owed to the supplier');
+SELECT pg_temp.t_eqt((SELECT voucher_type FROM accounting_journal_entries WHERE source_id = 'EXP-1'), 'expense', 'voucher type expense');
+SELECT pg_temp.t_expect($$SELECT accounting_post_expense('EXP-X', '2025-06-22', '[{"taxable":"10","account":"sales_typo"}]')$$, 'BK004', 'unknown expense account refused');
+
+-- parties known only by name stay separate in the party balances
+SELECT accounting_post_purchase_bill('PB-N1', '2025-06-23', '[{"taxable":"300"}]', 'Walk-in vendor A');
+SELECT accounting_post_purchase_bill('PB-N2', '2025-06-23', '[{"taxable":"700"}]', 'Walk-in vendor B');
+SELECT pg_temp.t_eq((SELECT balance FROM accounting_party_balances('sundry_creditors') WHERE party_name = 'Walk-in vendor A'), -300, 'unnamed-id party A on its own row');
+SELECT pg_temp.t_eq((SELECT balance FROM accounting_party_balances('sundry_creditors') WHERE party_name = 'Walk-in vendor B'), -700, 'unnamed-id party B on its own row');
+
+SELECT pg_temp.t_assert(pg_temp.all_balanced(), 'every stored entry is balanced');
+SELECT pg_temp.t_eq((SELECT sum(debit) - sum(credit) FROM accounting_journal_lines), 0, 'the whole ledger sums to zero');
+
+\echo 'ALL TEST 03 ASSERTIONS PASSED'

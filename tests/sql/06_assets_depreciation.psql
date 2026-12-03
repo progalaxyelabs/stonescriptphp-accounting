@@ -1,0 +1,139 @@
+-- TEST 06: fixed-asset register and depreciation - WDV and SLM (pro rata by days), opening assets,
+-- run idempotency, year order / no gaps, reversal and re-run, register immutability.
+-- Expected figures are hand-computed (Python Decimal, half-up to paise):
+--   COMP-1  laptop 1,00,000 WDV 40% from 2024-10-01: FY24-25 182/365 days -> 19,945.21; FY25-26 80,054.79 x 40% -> 32,021.92
+--   FURN-1  furniture 50,000 SLM 10y residual 2,500 from 2024-04-01: 4,750.00 a year
+--   FURN-2  furniture 50,000 SLM 10y from 2025-01-01: FY24-25 90/365 -> 1,171.23; FY25-26 4,750.00
+--   OLD-1   car 8,00,000, opening accumulated 3,00,000 as of 2024-03-31, WDV 15%: FY24-25 75,000.00; FY25-26 63,750.00
+--   SHORT-1 office equipment 1,000 SLM 1.5y residual 50: FY24-25 633.33; FY25-26 capped at book value - residual = 316.67
+--   LAND-1  not depreciated
+--   totals: FY24-25 1,01,499.77; FY25-26 1,05,588.59
+\ir lib/helpers.psql
+SELECT accounting_ensure_setup();
+
+-- with no books yet, an asset in use before last financial year needs opening figures
+SELECT pg_temp.t_expect($$SELECT accounting_add_asset('EARLY-1', 'Old fan', 'ELECTRICAL_FITTINGS', '2020-01-01', '2020-01-01', 3000, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'cash')$$,
+                        'BK009', 'asset in use long before the books start needs opening figures');
+SELECT pg_temp.t_expect($$SELECT accounting_add_asset('EARLY-2', 'Old fan', 'ELECTRICAL_FITTINGS', '2020-01-01', '2020-01-01', 3000, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 1000, '2024-03-31')$$,
+                        'BK006', 'opening accumulated depreciation must be posted (credit account required)');
+-- the books start on 1 Apr 2024 (opening balances)
+SELECT accounting_post_journal('OPEN', '2024-04-01', '[{"account":"cash","debit":"100000"},{"account":"capital","credit":"100000"}]', 'Opening', 'ca', 'opening');
+
+SELECT pg_temp.t_eqt((accounting_add_asset('COMP-1', 'Billing laptop', 'COMPUTER_END_USER', '2024-09-25', '2024-10-01', 100000, 'Dell', 'Counter', NULL,
+                      NULL, NULL, NULL, NULL, 'bank', 0, NULL, 'u1')::JSONB)->>'method', 'WDV', 'method defaults to WDV from the category rate');
+SELECT pg_temp.t_eq((SELECT wdv_rate_pct FROM accounting_assets WHERE asset_code = 'COMP-1'), 40, 'rate copied from the category');
+SELECT accounting_add_asset('FURN-1', 'Shop racks', 'FURNITURE_GENERAL', '2024-04-01', '2024-04-01', 50000, 'Carpenter', NULL, NULL, 'SLM', NULL, NULL, NULL, 'sundry_creditors');
+SELECT pg_temp.t_eq((SELECT residual_value FROM accounting_assets WHERE asset_code = 'FURN-1'), 2500, 'SLM residual defaults to 5% of cost');
+SELECT pg_temp.t_eq((SELECT useful_life_years FROM accounting_assets WHERE asset_code = 'FURN-1'), 10, 'life copied from the category');
+SELECT accounting_add_asset('FURN-2', 'Waiting chairs', 'FURNITURE_GENERAL', '2024-12-20', '2025-01-01', 50000, NULL, NULL, NULL, 'SLM', NULL, NULL, NULL, 'cash');
+SELECT accounting_add_asset('OLD-1', 'Delivery car', 'MOTOR_CAR', '2020-06-01', '2020-06-01', 800000, NULL, NULL, 'brought in at books start', NULL, NULL, NULL, NULL,
+                       'opening_balance_equity', 300000, '2024-03-31');
+SELECT accounting_add_asset('SHORT-1', 'Label printer', 'OFFICE_EQUIPMENT', '2024-04-01', '2024-04-01', 1000, NULL, NULL, NULL, 'SLM', NULL, 1.5, NULL, 'cash');
+SELECT pg_temp.t_eqt((accounting_add_asset('LAND-1', 'Shop plot', 'LAND', '2024-04-01', '2024-04-01', 1000000, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'opening_balance_equity')::JSONB)->>'method',
+                     'NONE', 'land is registered without depreciation');
+
+SELECT pg_temp.t_eq(pg_temp.bal('fixed_assets'), 2001000, 'purchases posted to fixed assets at cost');
+SELECT pg_temp.t_eq(pg_temp.bal('accumulated_depreciation'), -300000, 'opening accumulated depreciation posted');
+SELECT pg_temp.t_eq(pg_temp.bal('opening_balance_equity'), -1500000, 'opening asset net value against opening balance equity');
+SELECT pg_temp.t_eq((SELECT balance FROM accounting_party_balances('sundry_creditors')), -50000, 'unpaid furniture owed to the vendor');
+SELECT pg_temp.t_eqt((accounting_add_asset('COMP-1', 'Billing laptop', 'COMPUTER_END_USER', '2024-09-25', '2024-10-01', 100000)::JSONB)->>'status', 'existing', 'same asset again is idempotent');
+SELECT pg_temp.t_expect($$SELECT accounting_add_asset('COMP-1', 'x', 'COMPUTER_END_USER', '2024-09-25', '2024-10-01', 99000)$$, 'BK009', 'same code with another cost refused');
+SELECT pg_temp.t_expect($$SELECT accounting_add_asset('X-1', 'x', 'INTANGIBLE_RIGHTS', '2024-09-25', '2024-10-01', 1000, NULL, NULL, NULL, 'SLM')$$, 'BK006', 'SLM without a life refused');
+SELECT pg_temp.t_expect($$SELECT accounting_add_asset('X-2', 'x', 'LAND', '2024-09-25', '2024-10-01', 1000, NULL, NULL, NULL, 'WDV', 10)$$, 'BK006', 'land cannot be depreciated');
+SELECT pg_temp.t_expect($$SELECT accounting_add_asset('X-3', 'x', 'COMPUTER_END_USER', '2024-10-02', '2024-10-01', 1000)$$, 'BK006', 'put to use before purchase refused');
+SELECT pg_temp.t_expect($$SELECT accounting_add_asset('X-4', 'x', 'COMPUTER_END_USER', '2024-10-01', '2024-10-01', 1000, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'cash', 2000, '2025-03-31')$$, 'BK006', 'opening accumulated above cost refused');
+SELECT pg_temp.t_expect($$SELECT accounting_add_asset('X-5', 'x', 'COMPUTER_END_USER', '2024-10-01', '2024-10-01', 1000, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'cash', 0, NULL, 'u', 'cash')$$, 'BK006', 'asset ledger must be a fixed-asset account');
+SELECT pg_temp.t_eqt((SELECT entry_date::TEXT FROM accounting_journal_entries WHERE source_type = 'asset_purchase' AND source_id = 'OLD-1'), '2024-03-31', 'an opening asset is posted on its opening date');
+
+-- the tenant default method: SLM (Schedule II lives) when the tenant chooses it
+SELECT accounting_update_settings(NULL, false, NULL, NULL, 'SLM');
+SELECT pg_temp.t_eqt((accounting_add_asset('SLM-1', 'Racks', 'FURNITURE_GENERAL', '2024-04-01', '2024-04-01', 1000, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'cash')::JSONB)->>'method', 'SLM', 'default method from settings');
+SELECT pg_temp.t_eqt((accounting_void_asset('SLM-1', 'test asset', 'u1')::JSONB)->>'status', 'voided', 'a mistaken registration is voided');
+SELECT accounting_update_settings(NULL, false, NULL, NULL, 'WDV');
+
+-- void: the purchase entry is reversed, the row stays, it is out of the register and of every run
+SELECT accounting_add_asset('VOID-1', 'Typo laptop', 'COMPUTER_END_USER', '2024-11-01', '2024-11-01', 999999, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'bank');
+SELECT pg_temp.t_eqt((accounting_void_asset('VOID-1', 'cost typed wrong', 'u1')::JSONB)->>'status', 'voided', 'void asset');
+SELECT pg_temp.t_eqt((accounting_void_asset('VOID-1', 'again', 'u1')::JSONB)->>'status', 'existing', 'void is idempotent');
+SELECT pg_temp.t_assert((SELECT status = 'void' AND voided_at IS NOT NULL FROM accounting_assets WHERE asset_code = 'VOID-1'), 'the row is kept as void');
+SELECT pg_temp.t_eqt((SELECT reversal_intent FROM accounting_journal_entries WHERE reverses_entry_id = (SELECT purchase_entry_id FROM accounting_assets WHERE asset_code = 'VOID-1')),
+                     'cancel', 'its purchase entry is reversed');
+SELECT pg_temp.t_expect($$SELECT accounting_dispose_asset('VOID-1', '2025-01-01', 1)$$, 'BK009', 'a void asset cannot be disposed');
+SELECT pg_temp.t_assert(NOT EXISTS (SELECT 1 FROM accounting_asset_register('2026-03-31') WHERE asset_code IN ('VOID-1', 'SLM-1')), 'void assets are not in the register');
+
+-- FY 2024-25 run
+SELECT pg_temp.t_eqt((accounting_run_depreciation('2024-25', 'ca')::JSONB)->>'status', 'posted', 'FY 2024-25 depreciation run');
+SELECT pg_temp.t_eq((SELECT depreciation FROM accounting_asset_depreciation d JOIN accounting_assets a ON a.id = d.asset_id WHERE a.asset_code = 'COMP-1'), 19945.21, 'WDV part year (182/365 days)');
+SELECT pg_temp.t_eq((SELECT depreciation FROM accounting_asset_depreciation d JOIN accounting_assets a ON a.id = d.asset_id WHERE a.asset_code = 'FURN-1'), 4750.00, 'SLM full year');
+SELECT pg_temp.t_eq((SELECT depreciation FROM accounting_asset_depreciation d JOIN accounting_assets a ON a.id = d.asset_id WHERE a.asset_code = 'FURN-2'), 1171.23, 'SLM part year (90/365 days)');
+SELECT pg_temp.t_eq((SELECT depreciation FROM accounting_asset_depreciation d JOIN accounting_assets a ON a.id = d.asset_id WHERE a.asset_code = 'OLD-1'), 75000.00, 'WDV on the opening book value');
+SELECT pg_temp.t_eq((SELECT days_used FROM accounting_asset_depreciation d JOIN accounting_assets a ON a.id = d.asset_id WHERE a.asset_code = 'COMP-1'), 182, 'days in use recorded');
+SELECT pg_temp.t_assert(NOT EXISTS (SELECT 1 FROM accounting_asset_depreciation d JOIN accounting_assets a ON a.id = d.asset_id WHERE a.asset_code = 'LAND-1'), 'land skipped');
+SELECT pg_temp.t_eq((SELECT total_depreciation FROM accounting_depreciation_runs WHERE fy_label = '2024-25'), 101499.77, 'run total');
+SELECT pg_temp.t_eq(pg_temp.bal('depreciation'), 101499.77, 'depreciation expense posted');
+SELECT pg_temp.t_eq(pg_temp.bal('accumulated_depreciation'), -401499.77, 'accumulated depreciation credited');
+SELECT pg_temp.t_eqt((SELECT entry_date::TEXT FROM accounting_journal_entries WHERE source_type = 'depreciation_run'), '2025-03-31', 'run entry dated the year end');
+SELECT pg_temp.t_eqt((accounting_run_depreciation('2024-25')::JSONB)->>'status', 'existing', 'running the same year again is idempotent');
+SELECT pg_temp.t_expect($$SELECT accounting_void_asset('COMP-1', 'x')$$, 'BK009', 'an asset in an active run cannot be voided');
+SELECT pg_temp.t_eq((SELECT count(*) FROM accounting_journal_entries WHERE source_type = 'depreciation_run'), 1, 'still one depreciation entry');
+
+-- year order, future years, backdated additions
+SELECT pg_temp.t_expect($$SELECT accounting_run_depreciation('2023-24')$$, 'BK010', 'an earlier year cannot run after a later one');
+SELECT pg_temp.t_expect($$SELECT accounting_run_depreciation('2099-00')$$, 'BK006', 'a year that has not ended cannot run');
+SELECT pg_temp.t_expect($$SELECT accounting_add_asset('LATE-1', 'Forgotten fan', 'ELECTRICAL_FITTINGS', '2025-02-01', '2025-02-01', 3000)$$, 'BK009', 'asset inside an already-run year refused');
+SELECT pg_temp.t_eqt((accounting_add_asset('LAND-2', 'Backdated land', 'LAND', '2025-02-01', '2025-02-01', 3000, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'cash')::JSONB)->>'status', 'created', 'non-depreciable assets are not blocked by runs');
+SELECT pg_temp.t_expect($$SELECT accounting_reverse_entry((SELECT entry_id FROM accounting_depreciation_runs WHERE fy_label = '2024-25'))$$, 'BK008', 'a run entry cannot be reversed as a plain entry');
+
+-- FY 2025-26 run
+SELECT accounting_run_depreciation('2025-26', 'ca');
+SELECT pg_temp.t_eq((SELECT depreciation FROM accounting_asset_depreciation d JOIN accounting_assets a ON a.id = d.asset_id JOIN accounting_depreciation_runs r ON r.id = d.run_id
+                      WHERE a.asset_code = 'COMP-1' AND r.fy_label = '2025-26'), 32021.92, 'WDV second year on the written-down value');
+SELECT pg_temp.t_eq((SELECT depreciation FROM accounting_asset_depreciation d JOIN accounting_assets a ON a.id = d.asset_id JOIN accounting_depreciation_runs r ON r.id = d.run_id
+                      WHERE a.asset_code = 'SHORT-1' AND r.fy_label = '2025-26'), 316.67, 'SLM capped at book value - residual');
+SELECT pg_temp.t_eq((SELECT closing_book_value FROM accounting_asset_depreciation d JOIN accounting_assets a ON a.id = d.asset_id JOIN accounting_depreciation_runs r ON r.id = d.run_id
+                      WHERE a.asset_code = 'SHORT-1' AND r.fy_label = '2025-26'), 50, 'SLM stops at the residual value');
+SELECT pg_temp.t_eq((SELECT total_depreciation FROM accounting_depreciation_runs WHERE fy_label = '2025-26'), 105588.59, 'FY 2025-26 total');
+
+-- register
+SELECT pg_temp.t_eq((SELECT book_value FROM accounting_asset_register('2025-03-31') WHERE asset_code = 'COMP-1'), 80054.79, 'register book value at 31 Mar 2025');
+SELECT pg_temp.t_eq((SELECT accumulated_depreciation FROM accounting_asset_register('2026-03-31') WHERE asset_code = 'OLD-1'), 438750, 'register accumulated incl. opening');
+SELECT pg_temp.t_eq((SELECT book_value FROM accounting_asset_register('2026-03-31') WHERE asset_code = 'LAND-1'), 1000000, 'land stays at cost');
+SELECT pg_temp.t_eq((SELECT count(*) FROM accounting_depreciation_schedule('2024-25')), 5, 'schedule rows FY 2024-25');
+SELECT pg_temp.t_eq((SELECT sum(cost) - sum(accumulated_depreciation) FROM accounting_asset_register('2026-03-31')), pg_temp.bal('fixed_assets') + pg_temp.bal('accumulated_depreciation'),
+                    'register net block = fixed assets - accumulated depreciation in the books');
+
+-- reversal and re-run
+SELECT pg_temp.t_expect($$SELECT accounting_reverse_depreciation_run('2024-25')$$, 'BK010', 'cannot reverse a year while a later run is active');
+SELECT pg_temp.t_eqt((accounting_reverse_depreciation_run('2025-26', 'rate check', '2026-04-15', 'ca')::JSONB)->>'status', 'reversed', 'reverse FY 2025-26');
+SELECT pg_temp.t_eq(pg_temp.bal('depreciation'), 101499.77, 'the reversal removed FY 2025-26 depreciation from the books');
+SELECT pg_temp.t_eq((SELECT book_value FROM accounting_asset_register('2026-03-31') WHERE asset_code = 'COMP-1'), 80054.79, 'reversed rows stop counting in the register');
+SELECT pg_temp.t_eqt((accounting_reverse_depreciation_run('2025-26')::JSONB)->>'status', 'existing', 'reversing again is idempotent');
+SELECT pg_temp.t_eqt((accounting_run_depreciation('2025-26')::JSONB)->>'revision', '2', 're-run is revision 2');
+SELECT pg_temp.t_eq((SELECT total_depreciation FROM accounting_depreciation_runs WHERE fy_label = '2025-26' AND reversed_at IS NULL), 105588.59, 're-run gives the same figures');
+SELECT pg_temp.t_eq((SELECT count(*) FROM accounting_depreciation_schedule('2025-26')), 5, 'schedule shows only the active run');
+-- gap: reverse both, then try the later year first
+SELECT accounting_reverse_depreciation_run('2025-26');
+SELECT accounting_reverse_depreciation_run('2024-25');
+SELECT pg_temp.t_eqt((SELECT e.entry_date::TEXT FROM accounting_depreciation_runs r JOIN accounting_journal_entries e ON e.id = r.reversal_entry_id
+                       WHERE r.fy_label = '2024-25' AND r.reversed_at IS NOT NULL), '2025-03-31',
+                     'a run reversal is dated the run''s own year end by default');
+SELECT pg_temp.t_eq((SELECT amount FROM accounting_profit_and_loss('2024-04-01', '2025-03-31') WHERE account_code = '6250'), 0,
+                    'so FY 2024-25 shows no depreciation while it is reversed (not a negative in the next year)');
+SELECT pg_temp.t_expect($$SELECT accounting_run_depreciation('2025-26')$$, 'BK010', 'a year cannot run while the previous year is missing');
+SELECT pg_temp.t_eqt((accounting_run_depreciation('2024-25')::JSONB)->>'status', 'posted', 'previous year re-run');
+SELECT pg_temp.t_eqt((accounting_run_depreciation('2025-26')::JSONB)->>'status', 'posted', 'then the next year');
+SELECT pg_temp.t_eq(pg_temp.bal('depreciation'), 101499.77 + 105588.59, 'books hold exactly one copy of each year');
+
+-- the register is protected
+SELECT pg_temp.t_expect($$UPDATE accounting_assets SET cost = 1 WHERE asset_code = 'COMP-1'$$, 'BK009', 'cost cannot change');
+SELECT pg_temp.t_expect($$UPDATE accounting_assets SET put_to_use_date = '2024-04-01' WHERE asset_code = 'COMP-1'$$, 'BK009', 'dates cannot change');
+UPDATE accounting_assets SET location = 'Back office', notes = 'moved' WHERE asset_code = 'COMP-1';
+SELECT pg_temp.t_eqt((SELECT location FROM accounting_assets WHERE asset_code = 'COMP-1'), 'Back office', 'descriptive fields can change');
+SELECT pg_temp.t_expect($$UPDATE accounting_assets SET disposal_amount = 5 WHERE asset_code = 'COMP-1'$$, 'BK009', 'disposal fields only via accounting_dispose_asset');
+SELECT pg_temp.t_expect($$DELETE FROM accounting_assets WHERE asset_code = 'COMP-1'$$, 'BK003', 'assets are never deleted');
+SELECT pg_temp.t_expect($$UPDATE accounting_asset_depreciation SET depreciation = 0$$, 'BK002', 'depreciation detail is immutable');
+SELECT pg_temp.t_expect($$UPDATE accounting_depreciation_runs SET total_depreciation = 0$$, 'BK002', 'runs are immutable');
+SELECT pg_temp.t_expect($$DELETE FROM accounting_depreciation_runs$$, 'BK003', 'runs are never deleted');
+
+SELECT pg_temp.t_assert(pg_temp.all_balanced(), 'every stored entry is balanced');
+\echo 'ALL TEST 06 ASSERTIONS PASSED'

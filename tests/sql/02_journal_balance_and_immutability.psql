@@ -1,0 +1,114 @@
+-- TEST 02: balance enforcement (functions AND the SQL trigger when the functions are bypassed),
+-- immutability of posted entries, lock date, input validation.
+\ir lib/helpers.psql
+SELECT accounting_ensure_setup();
+
+-- posting functions refuse unbalanced / malformed vouchers
+SELECT pg_temp.t_expect($$SELECT accounting_post_journal('j-unbal', '2025-05-01', '[{"account":"cash","debit":"100"},{"account":"capital","credit":"99"}]')$$, 'BK001', 'unbalanced journal refused');
+SELECT pg_temp.t_expect($$SELECT accounting_post_journal('j-one', '2025-05-01', '[{"account":"cash","debit":"100"}]')$$, 'BK001', 'single-line journal refused');
+SELECT pg_temp.t_expect($$SELECT accounting_post_journal('j-zero', '2025-05-01', '[{"account":"cash","debit":"0"},{"account":"capital","credit":"0"}]')$$, 'BK001', 'all-zero journal refused');
+SELECT pg_temp.t_expect($$SELECT accounting_post_journal('j-3dp', '2025-05-01', '[{"account":"cash","debit":"100.005"},{"account":"capital","credit":"100.005"}]')$$, 'BK006', 'three decimals refused');
+SELECT pg_temp.t_expect($$SELECT accounting_post_journal('j-both', '2025-05-01', '[{"account":"cash","debit":"10","credit":"10"},{"account":"capital","credit":"0"}]')$$, 'BK006', 'debit and credit on one line refused');
+SELECT pg_temp.t_expect($$SELECT accounting_post_journal('j-neg', '2025-05-01', '[{"account":"cash","debit":"-10"},{"account":"capital","credit":"-10"}]')$$, 'BK006', 'negative amount refused');
+SELECT pg_temp.t_expect($$SELECT accounting_post_journal('j-acc', '2025-05-01', '[{"account":"nope","debit":"10"},{"account":"capital","credit":"10"}]')$$, 'BK004', 'unknown account refused');
+SELECT pg_temp.t_expect($$SELECT accounting_post_journal('j-vt', '2025-05-01', '[{"account":"cash","debit":"10"},{"account":"capital","credit":"10"}]', NULL, NULL, 'sale')$$, 'BK006', 'manual voucher cannot pretend to be a sale');
+SELECT pg_temp.t_expect($$SELECT accounting_post_journal('j-rs', '2025-05-01', '[{"account":"cash","debit":"10"},{"account":"capital","credit":"10"}]', NULL, NULL, 'journal', 'reversal')$$, 'BK006', 'reserved source type refused');
+
+-- a good journal posts, lines are by account code or system key
+SELECT pg_temp.t_eqt((accounting_post_journal('j-ok', '2025-05-01', '[{"account":"1100","debit":"500.50"},{"account":"capital","credit":"500.50"}]', 'Owner brings cash', 'u1')::JSONB)->>'status', 'posted', 'balanced journal posts');
+SELECT pg_temp.t_eq(pg_temp.bal('cash'), 500.50, 'cash debited');
+SELECT pg_temp.t_eq(pg_temp.bal('capital'), -500.50, 'capital credited');
+SELECT pg_temp.t_assert((SELECT created_by = 'u1' AND source_type = 'manual_journal' AND source_id = 'j-ok' AND created_at IS NOT NULL
+                           FROM accounting_journal_entries WHERE source_id = 'j-ok'), 'audit trail stored (source, created_by, created_at)');
+
+-- BYPASS the functions: the deferred trigger still refuses an unbalanced entry
+CREATE FUNCTION pg_temp.raw_unbalanced() RETURNS VOID AS $$
+DECLARE v_id BIGINT;
+BEGIN
+    INSERT INTO accounting_journal_entries (entry_date, fy_label, voucher_type, source_type, source_id, total_amount, posting_hash, created_by)
+    VALUES ('2025-05-02', '2025-26', 'journal', 'raw', 'r1', 100, 'x', 'raw') RETURNING id INTO v_id;
+    INSERT INTO accounting_journal_lines (entry_id, line_no, account_id, debit) VALUES (v_id, 1, (SELECT id FROM accounting_accounts WHERE system_key = 'cash'), 100);
+    INSERT INTO accounting_journal_lines (entry_id, line_no, account_id, credit) VALUES (v_id, 2, (SELECT id FROM accounting_accounts WHERE system_key = 'capital'), 90);
+END; $$ LANGUAGE plpgsql;
+SELECT pg_temp.t_expect($$SELECT pg_temp.raw_unbalanced()$$, 'BK001', 'direct INSERT of an unbalanced entry fails (deferred trigger)');
+
+CREATE FUNCTION pg_temp.raw_no_lines() RETURNS VOID AS $$
+BEGIN
+    INSERT INTO accounting_journal_entries (entry_date, fy_label, voucher_type, source_type, source_id, total_amount, posting_hash, created_by)
+    VALUES ('2025-05-02', '2025-26', 'journal', 'raw', 'r2', 100, 'x', 'raw');
+END; $$ LANGUAGE plpgsql;
+SELECT pg_temp.t_expect($$SELECT pg_temp.raw_no_lines()$$, 'BK001', 'direct INSERT of an entry without lines fails');
+
+-- and at a real COMMIT (not only in a subtransaction): the transaction is rolled back
+\set ON_ERROR_STOP off
+BEGIN;
+INSERT INTO accounting_journal_entries (entry_date, fy_label, voucher_type, source_type, source_id, total_amount, posting_hash, created_by)
+VALUES ('2025-05-02', '2025-26', 'journal', 'raw', 'r3', 100, 'x', 'raw');
+INSERT INTO accounting_journal_lines (entry_id, line_no, account_id, debit)
+VALUES (currval('accounting_journal_entries_id_seq'), 1, (SELECT id FROM accounting_accounts WHERE system_key = 'cash'), 100);
+COMMIT;
+\set ON_ERROR_STOP on
+SELECT pg_temp.t_assert(NOT EXISTS (SELECT 1 FROM accounting_journal_entries WHERE source_type = 'raw'), 'unbalanced raw transaction did not persist at COMMIT');
+
+-- the entry guard: a direct INSERT cannot forge the transaction id, the FY label, or post into a locked period
+CREATE FUNCTION pg_temp.raw_forged() RETURNS TEXT AS $$
+DECLARE v_id BIGINT; v_fy TEXT; v_tx BIGINT;
+BEGIN
+    INSERT INTO accounting_journal_entries (entry_date, fy_label, voucher_type, source_type, source_id, total_amount, posting_hash, created_by, created_txid)
+    VALUES ('2025-05-02', '1999-00', 'journal', 'raw', 'r4', 1, 'x', 'raw', 42) RETURNING id, fy_label, created_txid INTO v_id, v_fy, v_tx;
+    RAISE EXCEPTION 'probe %|%', v_fy, (v_tx = txid_current());
+END; $$ LANGUAGE plpgsql;
+DO $$
+BEGIN
+    PERFORM pg_temp.raw_forged();
+EXCEPTION WHEN OTHERS THEN
+    PERFORM pg_temp.t_eqt(SQLERRM, 'probe 2025-26|t', 'direct INSERT gets the real FY label and transaction id');
+END $$;
+
+-- created_by is required: without the session actor and without p_created_by the post is refused
+SELECT set_config('accounting.actor', '', false);
+SELECT pg_temp.t_expect($$SELECT accounting_post_journal('j-noactor', '2025-05-01', '[{"account":"cash","debit":"1"},{"account":"capital","credit":"1"}]')$$, 'BK006', 'post without created_by refused');
+SELECT pg_temp.t_eqt((accounting_post_journal('j-actor', '2025-05-01', '[{"account":"cash","debit":"1"},{"account":"capital","credit":"1"}]', NULL, 'clerk-7')::JSONB)->>'status', 'posted', 'post with created_by works');
+SELECT pg_temp.t_eqt((SELECT created_by FROM accounting_journal_entries WHERE source_id = 'j-actor'), 'clerk-7', 'created_by stored');
+SELECT set_config('accounting.actor', 'test-runner', false);
+
+-- malformed amounts are refused with BK006, never a raw cast error
+SELECT pg_temp.t_expect($$SELECT accounting_post_journal('j-abc', '2025-05-01', '[{"account":"cash","debit":"abc"},{"account":"capital","credit":"1"}]')$$, 'BK006', 'non-numeric amount refused');
+SELECT pg_temp.t_expect($$SELECT accounting_post_journal('j-nan', '2025-05-01', '[{"account":"cash","debit":"NaN"},{"account":"capital","credit":"NaN"}]')$$, 'BK006', 'NaN refused');
+SELECT pg_temp.t_expect($$SELECT accounting_post_journal('j-inf', '2025-05-01', '[{"account":"cash","debit":"Infinity"},{"account":"capital","credit":"Infinity"}]')$$, 'BK006', 'Infinity refused');
+SELECT pg_temp.t_expect($$SELECT accounting_post_journal('j-big', '2025-05-01', '[{"account":"cash","debit":"1000000000000"},{"account":"capital","credit":"1000000000000"}]')$$, 'BK006', 'amount beyond numeric(14,2) refused');
+
+-- the internal poster cannot forge package entries when called directly (e.g. through the gateway /call)
+SELECT pg_temp.t_expect($$SELECT accounting__post_entry('reversal', 'reversal', '999', '2025-05-01', 'x', '[{"account":"cash","debit":"1"},{"account":"capital","credit":"1"}]', 'u', NULL, 'cancel')$$, 'BK006', 'fake reversal without the reversed entry refused');
+SELECT pg_temp.t_expect($$SELECT accounting__post_entry('reversal', 'reversal', (SELECT id::TEXT FROM accounting_journal_entries WHERE source_id = 'j-ok'), '2025-05-01', 'x', '[{"account":"cash","credit":"1"},{"account":"capital","debit":"1"}]', 'u', (SELECT id FROM accounting_journal_entries WHERE source_id = 'j-ok'), 'cancel')$$, 'BK006', 'reversal that is not the mirror refused');
+SELECT pg_temp.t_expect($$SELECT accounting__post_entry('journal', 'asset_disposal', 'X', '2025-05-01', 'x', '[{"account":"cash","debit":"1"},{"account":"capital","credit":"1"}]', 'u')$$, 'BK006', 'reserved asset source with another voucher refused');
+SELECT pg_temp.t_expect($$SELECT accounting__post_entry('depreciation', 'manual_journal', 'X', '2025-05-01', 'x', '[{"account":"cash","debit":"1"},{"account":"capital","credit":"1"}]', 'u')$$, 'BK006', 'depreciation voucher outside a run refused');
+
+-- immutability
+SELECT pg_temp.t_expect($$UPDATE accounting_journal_entries SET narration = 'edited' WHERE source_id = 'j-ok'$$, 'BK002', 'posted entry cannot be updated');
+SELECT pg_temp.t_expect($$UPDATE accounting_journal_lines SET debit = 1 WHERE entry_id = (SELECT id FROM accounting_journal_entries WHERE source_id = 'j-ok') AND debit > 0$$, 'BK002', 'posted line cannot be updated');
+SELECT pg_temp.t_expect($$DELETE FROM accounting_journal_entries WHERE source_id = 'j-ok'$$, 'BK003', 'posted entry cannot be deleted');
+SELECT pg_temp.t_expect($$DELETE FROM accounting_journal_lines$$, 'BK003', 'lines cannot be deleted');
+SELECT pg_temp.t_expect($$TRUNCATE accounting_journal_lines$$, 'BK003', 'lines cannot be truncated');
+SELECT pg_temp.t_expect($$INSERT INTO accounting_journal_lines (entry_id, line_no, account_id, debit) VALUES ((SELECT id FROM accounting_journal_entries WHERE source_id = 'j-ok'), 9, (SELECT id FROM accounting_accounts WHERE system_key = 'cash'), 1)$$,
+                        'BK002', 'a line cannot be added to an already-posted entry');
+
+-- inactive accounts refuse postings
+SELECT accounting_create_account('PETTY', 'Petty cash', 'asset', 'cash');
+SELECT accounting_update_account('PETTY', NULL, false);
+SELECT pg_temp.t_expect($$SELECT accounting_post_journal('j-inactive', '2025-05-03', '[{"account":"PETTY","debit":"10"},{"account":"cash","credit":"10"}]')$$, 'BK004', 'inactive account refuses postings');
+
+-- lock date: the CA closes FY 2024-25
+SELECT accounting_update_settings('2025-03-31');
+SELECT pg_temp.t_expect($$SELECT accounting_post_journal('j-locked', '2025-03-31', '[{"account":"cash","debit":"10"},{"account":"capital","credit":"10"}]')$$, 'BK005', 'entry in a locked period refused');
+SELECT pg_temp.t_expect($$INSERT INTO accounting_journal_entries (entry_date, fy_label, voucher_type, source_type, source_id, total_amount, posting_hash, created_by)
+                          VALUES ('2025-01-01', '2024-25', 'journal', 'raw', 'r5', 1, 'x', 'raw')$$, 'BK005', 'a direct INSERT into a locked period is refused too');
+SELECT pg_temp.t_eqt((accounting_post_journal('j-open', '2025-04-01', '[{"account":"cash","debit":"10"},{"account":"capital","credit":"10"}]')::JSONB)->>'status', 'posted', 'entry after the lock date posts');
+SELECT accounting_update_settings(NULL, true);
+SELECT pg_temp.t_eqt((accounting_post_journal('j-unlocked', '2025-03-31', '[{"account":"cash","debit":"10"},{"account":"capital","credit":"10"}]')::JSONB)->>'status', 'posted', 'clearing the lock reopens the period');
+
+-- the fy_label stored on the entry follows the entry date
+SELECT pg_temp.t_eqt((SELECT fy_label FROM accounting_journal_entries WHERE source_id = 'j-unlocked'), '2024-25', 'fy label stored from the entry date');
+SELECT pg_temp.t_assert(pg_temp.all_balanced(), 'every stored entry is balanced');
+
+\echo 'ALL TEST 02 ASSERTIONS PASSED'

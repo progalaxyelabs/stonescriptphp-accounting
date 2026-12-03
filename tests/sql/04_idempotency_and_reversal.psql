@@ -1,0 +1,87 @@
+-- TEST 04: idempotency on (source_type, source_id) by content fingerprint, reversal entries,
+-- cancel (never revived by a late retry) vs amend (reverse + repost), reversal dates.
+\ir lib/helpers.psql
+SELECT accounting_ensure_setup();
+
+-- the same event delivered twice (retry, double click, webhook redelivery) posts once
+SELECT accounting_post_sale_invoice('INV-10', '2025-07-01', '[{"taxable":"500","cgst":"45","sgst":"45"}]', 'Asha', 'C-10');
+SELECT pg_temp.t_eqt((accounting_post_sale_invoice('INV-10', '2025-07-01', '[{"taxable":"500","cgst":"45","sgst":"45"}]', 'Asha', 'C-10')::JSONB)->>'status',
+                     'existing', 'second post of the same source returns existing');
+SELECT pg_temp.t_eq((SELECT count(*) FROM accounting_journal_entries WHERE source_type = 'sale_invoice' AND source_id = 'INV-10'), 1, 'only one entry for the source');
+SELECT pg_temp.t_eqt((accounting_post_sale_invoice('INV-10', '2025-07-01', '[{"taxable":"500.00","cgst":45,"sgst":45.0}]', 'Asha', 'C-10')::JSONB)->>'status',
+                     'existing', 'a retry with 500 vs 500.00 formatting is the same document');
+SELECT pg_temp.t_eq(pg_temp.bal('sundry_debtors'), 590, 'debtors counted once');
+SELECT pg_temp.t_eqt((accounting_post_receipt('R-10', '2025-07-02', 590, 'cash', 'sundry_debtors', 'Asha', 'C-10')::JSONB)->>'status', 'posted', 'receipt posts');
+SELECT pg_temp.t_eqt((accounting_post_receipt('R-10', '2025-07-02', 590, 'cash', 'sundry_debtors', 'Asha', 'C-10')::JSONB)->>'status', 'existing', 'receipt retry returns existing');
+SELECT accounting_post_journal('MJ-10', '2025-07-02', '[{"account":"cash","debit":"5"},{"account":"capital","credit":"5"}]');
+SELECT pg_temp.t_eqt((accounting_post_journal('MJ-10', '2025-07-02', '[{"account":"cash","debit":"5"},{"account":"capital","credit":"5"}]')::JSONB)->>'status', 'existing',
+                     'a manual journal with the same key is idempotent');
+-- source ids are scoped by source type: the same id under another type is a different document
+SELECT pg_temp.t_eqt((accounting_post_purchase_bill('INV-10', '2025-07-01', '[{"taxable":"10"}]')::JSONB)->>'status', 'posted', 'same id, other source type posts');
+
+-- the same source with DIFFERENT content is a bug in the caller (edited without reversing): refused,
+-- even when the total is the same
+SELECT pg_temp.t_expect($$SELECT accounting_post_sale_invoice('INV-10', '2025-07-01', '[{"taxable":"600","cgst":"54","sgst":"54"}]')$$, 'BK011', 'changed total refused');
+SELECT pg_temp.t_expect($$SELECT accounting_post_sale_invoice('INV-10', '2025-07-01', '[{"taxable":"500","igst":"90"}]', 'Asha', 'C-10')$$, 'BK011', 'same total, CGST/SGST -> IGST refused');
+SELECT pg_temp.t_expect($$SELECT accounting_post_sale_invoice('INV-10', '2025-07-01', '[{"taxable":"500","cgst":"45","sgst":"45"}]', 'Bala', 'C-11')$$, 'BK011', 'same total, another customer refused');
+SELECT pg_temp.t_expect($$SELECT accounting_post_sale_invoice('INV-10', '2025-07-03', '[{"taxable":"500","cgst":"45","sgst":"45"}]', 'Asha', 'C-10')$$, 'BK011', 'same total, another date refused');
+
+-- CANCEL: reverse the source; a late retry of the original event never revives it
+SELECT pg_temp.t_eqt((accounting_reverse_source('sale_invoice', 'INV-10', NULL, 'Bill cancelled', 'u2')::JSONB)->>'status', 'posted', 'cancel reversal posted');
+SELECT pg_temp.t_assert((SELECT voucher_type = 'reversal' AND source_type = 'reversal' AND created_by = 'u2' AND narration = 'Bill cancelled'
+                              AND reversal_intent = 'cancel' AND entry_date = '2025-07-01'
+                              AND reverses_entry_id = (SELECT id FROM accounting_journal_entries WHERE source_type = 'sale_invoice' AND source_id = 'INV-10')
+                           FROM accounting_journal_entries WHERE voucher_type = 'reversal'), 'reversal links to the original, keeps the reason, dated like the original');
+SELECT pg_temp.t_eq(pg_temp.bal('sales'), 0, 'sales back to zero after the reversal');
+SELECT pg_temp.t_eq(pg_temp.bal('output_cgst'), 0, 'output CGST back to zero');
+SELECT pg_temp.t_eq((SELECT balance FROM accounting_party_balances() WHERE party_id = 'C-10'), -590, 'the reversal kept the party on the line (customer now in credit by the receipt)');
+SELECT pg_temp.t_eq((SELECT count(*) FROM accounting_journal_entries WHERE source_type = 'sale_invoice' AND source_id = 'INV-10'), 1, 'the original entry is still there (no delete)');
+SELECT pg_temp.t_eqt((accounting_post_sale_invoice('INV-10', '2025-07-01', '[{"taxable":"500","cgst":"45","sgst":"45"}]', 'Asha', 'C-10')::JSONB)->>'status',
+                     'cancelled', 'late retry of the issued event after a cancel returns cancelled');
+SELECT pg_temp.t_eq(pg_temp.bal('sales'), 0, 'the cancelled bill was not posted again');
+SELECT pg_temp.t_eqt((accounting_post_sale_invoice('INV-10', '2025-07-01', '[{"taxable":500,"cgst":45.0,"sgst":"45"}]', 'Asha', 'C-10')::JSONB)->>'status',
+                     'cancelled', 'the same retry with amounts formatted differently is still recognised');
+SELECT pg_temp.t_expect($$SELECT accounting_post_sale_invoice('INV-10', '2025-07-01', '[{"taxable":"600","cgst":"54","sgst":"54"}]', 'Asha', 'C-10')$$, 'BK012',
+                        'a corrected document after a CANCEL is refused loudly (must amend)');
+SELECT pg_temp.t_eqt((accounting_reverse_source('sale_invoice', 'INV-10', '2025-09-09')::JSONB)->>'status', 'existing', 'reversing again returns the first reversal (any date)');
+SELECT pg_temp.t_eq((SELECT count(*) FROM accounting_journal_entries WHERE voucher_type = 'reversal'), 1, 'still a single reversal');
+
+-- AMEND: reverse with intent amend, then post the corrected document as revision 2
+SELECT accounting_post_sale_invoice('INV-11', '2025-07-04', '[{"taxable":"1000","cgst":"90","sgst":"90"}]', 'Chitra', 'C-12');
+SELECT pg_temp.t_eqt((accounting_reverse_source('sale_invoice', 'INV-11', NULL, 'Rate corrected', 'u2', 'amend')::JSONB)->>'intent', 'amend', 'amend reversal');
+SELECT pg_temp.t_eqt((accounting_post_sale_invoice('INV-11', '2025-07-04', '[{"taxable":"1200","cgst":"108","sgst":"108"}]', 'Chitra', 'C-12')::JSONB)->>'source_revision',
+                     '2', 'corrected document posts as revision 2');
+SELECT pg_temp.t_eq(pg_temp.bal('sales'), -1200, 'sales now carries only the corrected value');
+SELECT pg_temp.t_eqt((accounting_post_sale_invoice('INV-11', '2025-07-04', '[{"taxable":"1200","cgst":"108","sgst":"108"}]', 'Chitra', 'C-12')::JSONB)->>'status', 'existing', 'revision 2 is idempotent too');
+SELECT pg_temp.t_expect($$SELECT accounting_post_sale_invoice('INV-11', '2025-07-04', '[{"taxable":"1000","cgst":"90","sgst":"90"}]', 'Chitra', 'C-12')$$, 'BK011',
+                        'a late retry of the ORIGINAL payload after an amend is refused, not silently ignored');
+SELECT pg_temp.t_eq((SELECT sum(debit - credit) FROM accounting_journal_lines l JOIN accounting_journal_entries e ON e.id = l.entry_id
+                      WHERE e.entry_date = '2025-07-04' AND l.account_id = (SELECT id FROM accounting_accounts WHERE system_key = 'sales')), -1200,
+                    'the amend reversal is dated like the original, so that day shows only the corrected sale');
+
+-- reversal rules
+SELECT pg_temp.t_expect($$SELECT accounting_reverse_entry((SELECT min(id) FROM accounting_journal_entries WHERE voucher_type = 'reversal'))$$, 'BK008', 'a reversal cannot be reversed');
+SELECT pg_temp.t_expect($$SELECT accounting__post_entry('reversal', 'reversal', r.id::TEXT, '2025-07-09', 'x',
+                               (SELECT jsonb_agg(jsonb_build_object('account_id', l.account_id, 'debit', l.credit, 'credit', l.debit,
+                                                                    'party_type', l.party_type, 'party_id', l.party_id))
+                                  FROM accounting_journal_lines l WHERE l.entry_id = r.id),
+                               'u', r.id, 'cancel')
+                          FROM accounting_journal_entries r WHERE r.id = (SELECT min(id) FROM accounting_journal_entries WHERE voucher_type = 'reversal')$$,
+                        'BK008', 'even a direct internal call cannot reverse a reversal');
+SELECT pg_temp.t_expect($$SELECT accounting_reverse_source('sale_invoice', 'NEVER-POSTED')$$, 'BK008', 'nothing to reverse');
+SELECT pg_temp.t_expect($$SELECT accounting_reverse_entry(999999)$$, 'BK008', 'unknown entry');
+SELECT pg_temp.t_expect($$SELECT accounting_reverse_source('receipt', 'R-10', '2025-07-01')$$, 'BK006', 'reversal dated before the original refused');
+SELECT pg_temp.t_expect($$SELECT accounting_reverse_source('receipt', 'R-10', NULL, NULL, NULL, 'later')$$, 'BK006', 'unknown intent refused');
+SELECT pg_temp.t_expect($$SELECT accounting_reverse_source('reversal', '1')$$, 'BK006', 'reserved source type cannot be reversed by source');
+SELECT accounting_update_settings('2025-07-31');
+SELECT pg_temp.t_expect($$SELECT accounting_reverse_source('receipt', 'R-10')$$, 'BK005', 'default reversal date (the original''s) inside a locked period is refused');
+SELECT pg_temp.t_expect($$SELECT accounting_reverse_source('receipt', 'R-10', '2025-07-10')$$, 'BK005', 'explicit date inside a locked period refused');
+SELECT pg_temp.t_eqt((accounting_reverse_source('receipt', 'R-10', '2025-08-01', 'refund')::JSONB)->>'status', 'posted', 'reversal of a locked-period entry dated after the lock works');
+SELECT accounting_update_settings(NULL, true);
+
+-- the unique key backs the advisory lock: a duplicate revision is impossible even by direct INSERT
+SELECT pg_temp.t_expect($$INSERT INTO accounting_journal_entries (entry_date, fy_label, voucher_type, source_type, source_id, source_revision, total_amount, posting_hash, created_by)
+                          VALUES ('2025-07-04', '2025-26', 'sale', 'sale_invoice', 'INV-11', 2, 1416, 'x', 'raw')$$, '23505', 'unique (source_type, source_id, revision)');
+
+SELECT pg_temp.t_assert(pg_temp.all_balanced(), 'every stored entry is balanced');
+\echo 'ALL TEST 04 ASSERTIONS PASSED'

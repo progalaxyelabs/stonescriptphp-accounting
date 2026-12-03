@@ -1,0 +1,65 @@
+-- Shared, session-local assertion helpers for the strict SQL tests (included with \ir lib/helpers.psql).
+-- A failed assertion raises, and ON_ERROR_STOP makes the whole file fail.
+\set ON_ERROR_STOP on
+SET client_min_messages = notice;
+-- query results are not the evidence (the 'ok:' notices and the final \echo are); keep the log readable
+\o /dev/null
+-- the posting actor for calls that do not pass created_by (apps pass the user; 02 tests the refusal)
+SET accounting.actor = 'test-runner';
+
+CREATE FUNCTION pg_temp.t_assert(p_ok BOOLEAN, p_label TEXT) RETURNS VOID AS $$
+BEGIN
+    IF p_ok IS NOT TRUE THEN
+        RAISE EXCEPTION 'ASSERTION FAILED: %', p_label;
+    END IF;
+    RAISE NOTICE 'ok: %', p_label;
+END; $$ LANGUAGE plpgsql;
+
+CREATE FUNCTION pg_temp.t_eq(p_actual NUMERIC, p_expected NUMERIC, p_label TEXT) RETURNS VOID AS $$
+BEGIN
+    IF p_actual IS DISTINCT FROM p_expected THEN
+        RAISE EXCEPTION 'ASSERTION FAILED: % (expected %, got %)', p_label, p_expected, p_actual;
+    END IF;
+    RAISE NOTICE 'ok: % = %', p_label, p_actual;
+END; $$ LANGUAGE plpgsql;
+
+CREATE FUNCTION pg_temp.t_eqt(p_actual TEXT, p_expected TEXT, p_label TEXT) RETURNS VOID AS $$
+BEGIN
+    IF p_actual IS DISTINCT FROM p_expected THEN
+        RAISE EXCEPTION 'ASSERTION FAILED: % (expected %, got %)', p_label, p_expected, p_actual;
+    END IF;
+    RAISE NOTICE 'ok: % = %', p_label, p_actual;
+END; $$ LANGUAGE plpgsql;
+
+-- runs a statement that must fail with the given SQLSTATE (and nothing else); deferred constraint
+-- triggers are fired inside the statement's subtransaction so balance violations are caught here too
+CREATE FUNCTION pg_temp.t_expect(p_sql TEXT, p_state TEXT, p_label TEXT) RETURNS VOID AS $$
+BEGIN
+    BEGIN
+        EXECUTE p_sql;
+        SET CONSTRAINTS ALL IMMEDIATE;
+        SET CONSTRAINTS ALL DEFERRED;
+    EXCEPTION WHEN OTHERS THEN
+        IF SQLSTATE = p_state THEN
+            RAISE NOTICE 'ok: % (raised %: %)', p_label, p_state, left(SQLERRM, 120);
+            RETURN;
+        END IF;
+        RAISE EXCEPTION 'ASSERTION FAILED: % - expected % but got % (%)', p_label, p_state, SQLSTATE, SQLERRM;
+    END;
+    RAISE EXCEPTION 'ASSERTION FAILED: % - expected % but nothing was raised', p_label, p_state;
+END; $$ LANGUAGE plpgsql;
+
+-- account balance (debit - credit), all time, by system_key or code
+CREATE FUNCTION pg_temp.bal(p_ref TEXT) RETURNS NUMERIC AS $$
+    SELECT COALESCE(sum(l.debit - l.credit), 0)
+      FROM accounting_journal_lines l
+     WHERE l.account_id = (SELECT id FROM accounting_accounts WHERE system_key = p_ref OR code = p_ref ORDER BY (system_key = p_ref) DESC NULLS LAST LIMIT 1);
+$$ LANGUAGE sql;
+
+-- every entry ever written is balanced (belt and braces on top of the trigger)
+CREATE FUNCTION pg_temp.all_balanced() RETURNS BOOLEAN AS $$
+    SELECT NOT EXISTS (
+        SELECT 1 FROM accounting_journal_entries e
+         WHERE e.total_amount <> (SELECT sum(debit) FROM accounting_journal_lines WHERE entry_id = e.id)
+            OR e.total_amount <> (SELECT sum(credit) FROM accounting_journal_lines WHERE entry_id = e.id));
+$$ LANGUAGE sql;

@@ -1,0 +1,76 @@
+-- TEST 01: setup, chart of accounts, asset-category rates, account rules, no hard deletes, FY labels.
+\ir lib/helpers.psql
+
+-- setup is idempotent and seeds the template
+SELECT pg_temp.t_eqt((accounting_ensure_setup()::JSONB)->>'status', 'set_up', 'first accounting_ensure_setup sets up');
+SELECT pg_temp.t_eqt((accounting_ensure_setup()::JSONB)->>'status', 'ready', 'second accounting_ensure_setup is a no-op');
+SELECT pg_temp.t_eq((SELECT count(*) FROM accounting_accounts WHERE is_system), 57, 'system accounts seeded');
+SELECT pg_temp.t_eq((SELECT count(*) FROM accounting_asset_categories WHERE is_system), 24, 'asset categories seeded');
+SELECT pg_temp.t_assert((SELECT bool_and(system_key IS NOT NULL) FROM accounting_accounts), 'every seeded account has a system key');
+SELECT pg_temp.t_eqt((SELECT account_group FROM accounting_accounts WHERE system_key = 'output_igst'), 'tax_liability', 'output IGST is a tax liability');
+SELECT pg_temp.t_eqt((SELECT account_group FROM accounting_accounts WHERE system_key = 'input_cgst'), 'tax_asset', 'input CGST is a tax asset');
+SELECT pg_temp.t_assert(EXISTS (SELECT 1 FROM accounting_accounts WHERE system_key = 'gst_rcm_payable'), 'RCM payable ledger exists');
+
+-- rates from the official sources (spot checks against Income-tax Rules 2026 App. I / Companies Act Sch. II)
+SELECT pg_temp.t_eq((SELECT it_wdv_rate_pct FROM accounting_asset_categories WHERE code = 'COMPUTER_END_USER'), 40, 'computers 40% WDV (App I III(5))');
+SELECT pg_temp.t_eq((SELECT useful_life_years FROM accounting_asset_categories WHERE code = 'COMPUTER_END_USER'), 3, 'laptops 3 years (Sch II XII(ii))');
+SELECT pg_temp.t_eq((SELECT it_wdv_rate_pct FROM accounting_asset_categories WHERE code = 'FURNITURE_GENERAL'), 10, 'furniture 10% WDV');
+SELECT pg_temp.t_eq((SELECT useful_life_years FROM accounting_asset_categories WHERE code = 'FURNITURE_HOSPITALITY_EDU'), 8, 'restaurant/school furniture 8 years');
+SELECT pg_temp.t_eq((SELECT it_wdv_rate_pct FROM accounting_asset_categories WHERE code = 'INTANGIBLE_RIGHTS'), 25, 'intangibles 25% (App I Part B)');
+SELECT pg_temp.t_assert((SELECT useful_life_years IS NULL FROM accounting_asset_categories WHERE code = 'INTANGIBLE_RIGHTS'), 'intangibles have no Sch II life');
+SELECT pg_temp.t_assert((SELECT NOT is_depreciable FROM accounting_asset_categories WHERE code = 'LAND'), 'land is not depreciable');
+SELECT pg_temp.t_assert((SELECT bool_and(source_note IS NOT NULL) FROM accounting_asset_categories), 'every category cites its source');
+
+-- tenant accounts
+SELECT pg_temp.t_eqt((accounting_create_account('HDFC-01', 'HDFC current account', 'asset', 'bank', NULL, 'HDFC Bank', '4321', NULL, NULL, 'u1')::JSONB)->>'status', 'created', 'add a second bank account');
+SELECT pg_temp.t_eqt((accounting_create_account('HDFC-01', 'HDFC current account', 'asset', 'bank')::JSONB)->>'status', 'existing', 'same code again is idempotent');
+SELECT pg_temp.t_expect($$SELECT accounting_create_account('HDFC-01', 'x', 'expense', 'indirect_expense')$$, 'BK006', 'same code with another type is refused');
+SELECT pg_temp.t_expect($$SELECT accounting_create_account('X1', 'x', 'asset', 'direct_income')$$, 'BK006', 'invalid type/group pair is refused');
+SELECT pg_temp.t_expect($$SELECT accounting_create_account('cash', 'x', 'asset', 'cash')$$, 'BK006', 'a system key cannot be used as a code');
+SELECT pg_temp.t_expect($$SELECT accounting_create_account('X2', 'x', 'asset', 'bank', NULL, NULL, '123456789')$$, 'BK006', 'full bank account numbers are not stored');
+
+-- system accounts are protected; tenant accounts can be deactivated, nothing is deleted
+SELECT pg_temp.t_expect($$SELECT accounting_update_account('cash', NULL, false)$$, 'BK006', 'system account cannot be deactivated');
+SELECT pg_temp.t_expect($$UPDATE accounting_accounts SET account_type = 'expense', account_group = 'indirect_expense' WHERE system_key = 'sales'$$, 'BK006', 'system account cannot be retyped');
+SELECT pg_temp.t_expect($$UPDATE accounting_accounts SET code = '9999' WHERE code = 'HDFC-01'$$, 'BK006', 'account code never changes');
+SELECT pg_temp.t_eqt((accounting_update_account('cash', 'Cash counter')::JSONB)->>'name', 'Cash counter', 'system account can be renamed');
+SELECT pg_temp.t_assert(((accounting_update_account('HDFC-01', NULL, false)::JSONB)->>'is_active')::BOOLEAN = false, 'tenant account deactivated');
+SELECT pg_temp.t_expect($$DELETE FROM accounting_accounts WHERE code = 'HDFC-01'$$, 'BK003', 'accounts are never deleted');
+SELECT pg_temp.t_expect($$TRUNCATE accounting_accounts CASCADE$$, 'BK003', 'accounts cannot be truncated');
+SELECT pg_temp.t_expect($$DELETE FROM accounting_asset_categories$$, 'BK003', 'asset categories are never deleted');
+SELECT pg_temp.t_expect($$DELETE FROM accounting_settings$$, 'BK003', 'settings are never deleted');
+
+-- admin entry for the rates table
+SELECT pg_temp.t_eqt((accounting_upsert_asset_category('COMPUTER_END_USER', 'Computers - end-user devices', true, 40, 4, 'Board note 2026-12', true, 'ca')::JSONB)->>'status', 'updated', 'admin may change a life');
+SELECT pg_temp.t_eq((SELECT useful_life_years FROM accounting_asset_categories WHERE code = 'COMPUTER_END_USER'), 4, 'changed life stored');
+SELECT pg_temp.t_eqt((accounting_upsert_asset_category('SOLAR_PANELS', 'Solar panels', true, 40, NULL, 'IT App.I III(7)(xiii)')::JSONB)->>'status', 'created', 'admin may add a category');
+SELECT pg_temp.t_expect($$SELECT accounting_upsert_asset_category('BAD', 'Bad', true, 0)$$, 'BK006', 'zero rate refused');
+SELECT accounting_upsert_asset_category('FURNITURE_GENERAL', 'Furniture (renamed only)');
+SELECT pg_temp.t_assert((SELECT it_wdv_rate_pct = 10 AND useful_life_years = 10 FROM accounting_asset_categories WHERE code = 'FURNITURE_GENERAL'),
+                        'a rename keeps the stored rate and life');
+SELECT accounting_upsert_asset_category('SOLAR_PANELS', 'Solar panels', true, NULL, NULL, NULL, true, 'ca', true, false);
+SELECT pg_temp.t_assert((SELECT it_wdv_rate_pct IS NULL FROM accounting_asset_categories WHERE code = 'SOLAR_PANELS'), 'clear_rate removes a rate explicitly');
+
+-- timezone: "today" follows the tenant's zone, not the server's
+SELECT pg_temp.t_eqt((accounting_get_settings()::JSONB)->>'timezone', 'Asia/Kolkata', 'default books timezone');
+SELECT pg_temp.t_assert(accounting__today() = (now() AT TIME ZONE 'Asia/Kolkata')::DATE, 'accounting__today is the IST date');
+SELECT pg_temp.t_expect($$SELECT accounting_update_settings(NULL, false, NULL, NULL, NULL, 'Mars/Base')$$, 'BK006', 'unknown timezone refused');
+SELECT pg_temp.t_expect($$SELECT accounting_update_settings(NULL, false, NULL, NULL, 'DDB')$$, 'BK006', 'unknown depreciation method refused');
+
+-- financial year labels (Indian FY April-March)
+SELECT pg_temp.t_eqt(accounting_fy_label('2026-05-10'), '2026-27', 'May 2026 is FY 2026-27');
+SELECT pg_temp.t_eqt(accounting_fy_label('2027-03-31'), '2026-27', '31 Mar 2027 is FY 2026-27');
+SELECT pg_temp.t_eqt(accounting_fy_label('2026-04-01'), '2026-27', '1 Apr 2026 starts FY 2026-27');
+SELECT pg_temp.t_eqt(accounting_fy_label('2099-12-31'), '2099-00', 'century wrap label');
+SELECT pg_temp.t_eqt(accounting_fy_label('2026-05-10', 1), '2026', 'calendar-year label');
+SELECT pg_temp.t_assert((SELECT fy_start = '2025-04-01' AND fy_end = '2026-03-31' FROM accounting_fy_bounds(NULL, '2025-26')), 'bounds by label');
+SELECT pg_temp.t_assert((SELECT fy_end = '2025-03-31' FROM accounting_fy_bounds('2024-04-01')), 'leap-aware year end (FY 2024-25)');
+SELECT pg_temp.t_expect($$SELECT * FROM accounting_fy_bounds(NULL, '2025-27')$$, 'BK006', 'malformed FY label refused');
+
+-- FY start month may change only before any posting
+SELECT pg_temp.t_eq(((accounting_update_settings(NULL, false, 1)::JSONB)->>'fy_start_month')::NUMERIC, 1, 'FY start month changeable while empty');
+SELECT accounting_update_settings(NULL, false, 4);
+SELECT accounting_post_journal('open-1', '2025-04-01', '[{"account":"cash","debit":"100"},{"account":"capital","credit":"100"}]', 'Opening', 'u1', 'opening');
+SELECT pg_temp.t_expect($$SELECT accounting_update_settings(NULL, false, 1)$$, 'BK006', 'FY start month locked after the first entry');
+
+\echo 'ALL TEST 01 ASSERTIONS PASSED'

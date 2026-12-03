@@ -1,0 +1,74 @@
+-- TEST 05: reports over two financial years - ledger, cash book, bank book, day book, trial balance,
+-- profit and loss, balance sheet. Hand-computed figures (see the comments).
+\ir lib/helpers.psql
+SELECT accounting_ensure_setup();
+
+-- FY 2024-25: opening 50,000 cash + 1,00,000 bank as capital; cash sale 10,000 + 18% GST; credit purchase
+-- 6,000 + 5% GST; rent 2,000 cash.  Profit 2024-25 = 10,000 - 6,000 - 2,000 = 2,000.
+SELECT accounting_post_journal('OPEN', '2024-04-01', '[{"account":"cash","debit":"50000"},{"account":"bank","debit":"100000"},{"account":"capital","credit":"150000"}]', 'Opening balances', 'ca', 'opening');
+SELECT accounting_post_sale_invoice('S-24-1', '2024-05-01', '[{"taxable":"10000","cgst":"900","sgst":"900"}]', NULL, NULL, 'cash');
+SELECT accounting_post_purchase_bill('P-24-1', '2024-05-02', '[{"taxable":"6000","cgst":"150","sgst":"150"}]', 'Supplier A', 'S-A');
+SELECT accounting_post_expense('E-24-1', '2024-06-01', '[{"taxable":"2000","account":"rent"}]');
+-- FY 2025-26: inter-state sale 20,000 + IGST 3,600 into the bank; salaries 5,000 from bank; pay supplier 6,300;
+-- drawings 1,000 cash.  Profit 2025-26 = 20,000 - 5,000 = 15,000.
+SELECT accounting_post_sale_invoice('S-25-1', '2025-05-01', '[{"taxable":"20000","igst":"3600"}]', NULL, NULL, 'bank');
+SELECT accounting_post_expense('E-25-1', '2025-05-31', '[{"taxable":"5000","account":"salaries"}]', 'bank');
+SELECT accounting_post_payment('PAY-25-1', '2025-06-01', 6300, 'bank', 'sundry_creditors', 'Supplier A', 'S-A');
+SELECT accounting_post_journal('DRAW-1', '2025-06-15', '[{"account":"drawings","debit":"1000"},{"account":"cash","credit":"1000"}]');
+
+-- trial balance FY 2025-26
+SELECT pg_temp.t_eq((SELECT sum(closing_balance) FROM accounting_trial_balance('2025-04-01', '2026-03-31')), 0, 'trial balance closing sums to zero');
+SELECT pg_temp.t_eq((SELECT sum(opening_balance) FROM accounting_trial_balance('2025-04-01', '2026-03-31')), 0, 'trial balance opening sums to zero');
+SELECT pg_temp.t_eq((SELECT sum(period_debit) - sum(period_credit) FROM accounting_trial_balance('2025-04-01', '2026-03-31')), 0, 'period debits = credits');
+SELECT pg_temp.t_eq((SELECT opening_balance FROM accounting_trial_balance('2025-04-01', '2026-03-31') WHERE account_code = '3200'), -2000, 'last year''s profit carried into retained earnings');
+SELECT pg_temp.t_eq((SELECT opening_balance FROM accounting_trial_balance('2025-04-01', '2026-03-31') WHERE account_code = '4100'), 0, 'sales start the new year at zero');
+SELECT pg_temp.t_eq((SELECT closing_balance FROM accounting_trial_balance('2025-04-01', '2026-03-31') WHERE account_code = '4100'), -20000, 'sales of the year');
+SELECT pg_temp.t_eq((SELECT opening_balance FROM accounting_trial_balance('2025-04-01', '2026-03-31') WHERE account_code = '1100'), 59800, 'cash opening carried forward');
+SELECT pg_temp.t_eqt((SELECT closing_side FROM accounting_trial_balance('2025-04-01', '2026-03-31') WHERE account_code = '3100'), 'Cr', 'capital is a credit balance');
+SELECT pg_temp.t_eq((SELECT sum(closing_balance) FROM accounting_trial_balance(NULL, '2025-09-30')), 0, 'default from = FY start of "to"');
+SELECT pg_temp.t_eq((SELECT sum(closing_balance) FROM accounting_trial_balance('2024-06-01', '2025-08-31')), 0, 'a period across years still balances');
+
+-- profit and loss
+SELECT pg_temp.t_eq((SELECT amount FROM accounting_profit_and_loss('2024-04-01', '2025-03-31') WHERE account_code = 'net_profit'), 2000, 'net profit 2024-25');
+SELECT pg_temp.t_eq((SELECT amount FROM accounting_profit_and_loss('2024-04-01', '2025-03-31') WHERE account_code = 'gross_profit'), 4000, 'gross profit 2024-25 (sales - purchases)');
+SELECT pg_temp.t_eq((SELECT amount FROM accounting_profit_and_loss('2025-04-01', '2026-03-31') WHERE account_code = 'net_profit'), 15000, 'net profit 2025-26');
+SELECT pg_temp.t_eq((SELECT amount FROM accounting_profit_and_loss('2025-04-01', '2026-03-31') WHERE account_code = '6100'), 5000, 'salaries line in the P&L');
+SELECT pg_temp.t_eq((SELECT amount FROM accounting_profit_and_loss('2025-05-01', '2025-05-01') WHERE account_code = 'net_profit'), 20000, 'any period (one day)');
+
+-- balance sheet as on 31 Mar 2026
+SELECT pg_temp.t_eq((SELECT amount FROM accounting_balance_sheet('2026-03-31') WHERE account_code = 'total_assets'), 171400, 'total assets');
+SELECT pg_temp.t_eq((SELECT amount FROM accounting_balance_sheet('2026-03-31') WHERE account_code = 'total_liabilities_and_equity'), 171400, 'liabilities + equity = assets');
+SELECT pg_temp.t_eq((SELECT amount FROM accounting_balance_sheet('2026-03-31') WHERE account_code = 'profit_prior_years'), 2000, 'earlier years'' profit');
+SELECT pg_temp.t_eq((SELECT amount FROM accounting_balance_sheet('2026-03-31') WHERE account_code = 'profit_current_year'), 15000, 'current year profit');
+SELECT pg_temp.t_eq((SELECT amount FROM accounting_balance_sheet('2026-03-31') WHERE account_code = '3110'), -1000, 'drawings reduce equity');
+SELECT pg_temp.t_assert(NOT EXISTS (SELECT 1 FROM accounting_balance_sheet('2026-03-31') WHERE account_code = '2100'), 'settled creditors not listed');
+SELECT pg_temp.t_eq((SELECT amount FROM accounting_balance_sheet('2025-03-31') WHERE account_code = 'total_assets')
+                  - (SELECT amount FROM accounting_balance_sheet('2025-03-31') WHERE account_code = 'total_liabilities_and_equity'), 0, 'balance sheet balances at the previous year end');
+
+-- cash book / bank book / ledger (FY 2025-26)
+SELECT pg_temp.t_eq((SELECT balance FROM accounting_cash_book('2025-04-01', '2026-03-31') WHERE row_kind = 'opening'), 59800, 'cash book opening');
+SELECT pg_temp.t_eq((SELECT balance FROM accounting_cash_book('2025-04-01', '2026-03-31') WHERE row_kind = 'closing'), 58800, 'cash book closing');
+SELECT pg_temp.t_eq((SELECT balance FROM accounting_bank_book(NULL, '2025-04-01', '2026-03-31') WHERE row_kind = 'closing'), 112300, 'bank book closing');
+SELECT pg_temp.t_eq((SELECT count(*) FROM accounting_bank_book('bank', '2025-04-01', '2026-03-31') WHERE row_kind = 'line'), 3, 'bank book lines');
+SELECT pg_temp.t_expect($$SELECT * FROM accounting_bank_book('cash')$$, 'BK006', 'bank book refuses a non-bank account');
+SELECT pg_temp.t_eq((SELECT balance FROM accounting_account_ledger('bank', '2025-04-01', '2026-03-31') WHERE row_kind = 'line' ORDER BY entry_date DESC, entry_id DESC LIMIT 1), 112300,
+                    'running balance of the last ledger line = closing');
+SELECT pg_temp.t_eq((SELECT credit FROM accounting_account_ledger('4100', '2024-04-01', '2025-03-31') WHERE row_kind = 'closing'), 10000, 'sales ledger by account code');
+SELECT pg_temp.t_eq((SELECT balance FROM accounting_account_ledger('sales', '2025-04-01', '2026-03-31') WHERE row_kind = 'opening'), 0,
+                    'an income ledger opens each financial year at zero (last year is in retained earnings)');
+SELECT pg_temp.t_eq((SELECT balance FROM accounting_account_ledger('sales', '2025-06-01', '2026-03-31') WHERE row_kind = 'opening'), -20000,
+                    'mid-year opening counts this year''s sales only');
+SELECT pg_temp.t_eq((SELECT balance FROM accounting_account_ledger('rent', '2025-04-01', '2026-03-31') WHERE row_kind = 'closing'), 0, 'expense ledger resets too');
+SELECT pg_temp.t_eq((SELECT balance FROM accounting_account_ledger('cash', '2025-04-01', '2026-03-31') WHERE row_kind = 'opening'), 59800, 'balance-sheet ledgers carry history');
+SELECT pg_temp.t_eq((SELECT count(*) FROM accounting_account_ledger('cash', '2025-07-01', '2025-07-31') WHERE row_kind = 'line'), 0, 'empty period still returns opening + closing');
+SELECT pg_temp.t_expect($$SELECT * FROM accounting_account_ledger('cash', '2025-07-31', '2025-07-01')$$, 'BK006', 'from after to refused');
+
+-- day book
+SELECT pg_temp.t_eq((SELECT count(*) FROM accounting_day_book('2025-04-01', '2026-03-31')), 9, 'day book lines in FY 2025-26');
+SELECT pg_temp.t_eq((SELECT count(DISTINCT entry_id) FROM accounting_day_book('2025-04-01', '2026-03-31')), 4, 'day book entries in FY 2025-26');
+SELECT pg_temp.t_eq((SELECT sum(debit) - sum(credit) FROM accounting_day_book('2024-04-01', '2026-03-31')), 0, 'day book balances');
+
+-- chart of accounts with balances
+SELECT pg_temp.t_eq((SELECT balance FROM accounting_list_accounts(false, '2026-03-31') WHERE code = '1200'), 112300, 'account list balance');
+
+\echo 'ALL TEST 05 ASSERTIONS PASSED'

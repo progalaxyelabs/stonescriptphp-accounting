@@ -1,0 +1,71 @@
+-- TEST 07: disposal / sale of assets with part-year depreciation and gain / loss posting.
+-- Hand-computed (Python Decimal, half-up):
+--   COMP-1 laptop 1,00,000 WDV 40% from 2024-10-01. FY24-25 run: 19,945.21 -> book value 80,054.79.
+--     Sold 2025-06-30 for 75,000 + CGST 6,750 + SGST 6,750 into the bank. Part year 2025-04-01..06-30 = 91/365 days:
+--     80,054.79 x 40% x 91/365 = 7,983.55 -> book value 72,071.24 -> GAIN 2,928.76.
+--   COMP-2 30,000 WDV 40% from 2025-04-01, scrapped 2025-09-30 (183 days) -> 6,016.44 -> LOSS 23,983.56.
+--   COMP-3 10,000 WDV 40% from 2024-04-01: FY24-25 4,000; FY25-26 2,400 (run after the disposals).
+--   LAND-1 5,00,000 sold for 6,00,000 -> GAIN 1,00,000, no depreciation.
+\ir lib/helpers.psql
+SELECT accounting_ensure_setup();
+SELECT accounting_post_journal('OPEN', '2024-04-01', '[{"account":"bank","debit":"1000000"},{"account":"capital","credit":"1000000"}]', 'Opening', 'ca', 'opening');
+
+SELECT accounting_add_asset('COMP-1', 'Billing laptop', 'COMPUTER_END_USER', '2024-10-01', '2024-10-01', 100000, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'bank');
+SELECT accounting_add_asset('COMP-3', 'Old desktop', 'COMPUTER_END_USER', '2024-04-01', '2024-04-01', 10000, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'bank');
+SELECT accounting_add_asset('LAND-1', 'Plot', 'LAND', '2024-04-01', '2024-04-01', 500000, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'capital');
+SELECT accounting_run_depreciation('2024-25');
+SELECT pg_temp.t_eq((SELECT total_depreciation FROM accounting_depreciation_runs WHERE fy_label = '2024-25'), 23945.21, 'FY 2024-25 run');
+SELECT accounting_add_asset('COMP-2', 'Spare laptop', 'COMPUTER_END_USER', '2025-04-01', '2025-04-01', 30000, NULL, NULL, NULL, NULL, NULL, NULL, NULL, 'bank');
+
+-- sale with a gain and GST charged on the sale
+SELECT pg_temp.t_expect($$SELECT accounting_dispose_asset('COMP-1', '2024-09-30', 1)$$, 'BK006', 'disposal before put-to-use refused');
+SELECT pg_temp.t_expect($$SELECT accounting_dispose_asset('COMP-1', '2025-06-30', 1, 'bank', 1, 0, 1)$$, 'BK006', 'IGST with CGST on a disposal refused');
+SELECT pg_temp.t_eqt((accounting_dispose_asset('COMP-1', '2025-06-30', 75000, 'bank', 6750, 6750, 0, 'Buyer B', 'C-9', NULL, 'u1')::JSONB)->>'status', 'disposed', 'COMP-1 sold');
+SELECT pg_temp.t_eq((SELECT depreciation FROM accounting_asset_depreciation d JOIN accounting_assets a ON a.id = d.asset_id WHERE a.asset_code = 'COMP-1' AND d.kind = 'disposal'), 7983.55,
+                    'part-year depreciation up to the sale date (91/365 days)');
+SELECT pg_temp.t_eq(pg_temp.bal('gain_on_asset_sale'), -2928.76, 'gain on sale credited');
+SELECT pg_temp.t_eq(pg_temp.bal('output_cgst'), -6750, 'GST on the asset sale credited');
+SELECT pg_temp.t_eq(pg_temp.bal('fixed_assets'), 10000 + 500000 + 30000, 'sold asset removed from fixed assets at cost');
+SELECT pg_temp.t_eq(pg_temp.bal('accumulated_depreciation'), -4000, 'its accumulated depreciation removed too (only COMP-3 remains)');
+SELECT pg_temp.t_eq(pg_temp.bal('depreciation'), 23945.21 + 7983.55, 'part-year depreciation charged');
+SELECT pg_temp.t_assert((SELECT status = 'disposed' AND disposal_amount = 75000 AND disposal_entry_id IS NOT NULL FROM accounting_assets WHERE asset_code = 'COMP-1'), 'register marks the asset disposed');
+SELECT pg_temp.t_eqt((accounting_dispose_asset('COMP-1', '2025-06-30', 75000, 'bank', 6750, 6750)::JSONB)->>'status', 'existing', 'same disposal again is idempotent');
+SELECT pg_temp.t_expect($$SELECT accounting_dispose_asset('COMP-1', '2025-07-01', 70000)$$, 'BK009', 'a second, different disposal refused');
+
+-- scrapped (no sale): the whole book value is a loss
+SELECT accounting_dispose_asset('COMP-2', '2025-09-30', 0);
+SELECT pg_temp.t_eq((SELECT depreciation FROM accounting_asset_depreciation d JOIN accounting_assets a ON a.id = d.asset_id WHERE a.asset_code = 'COMP-2'), 6016.44, 'part year for a scrapped asset (183 days)');
+SELECT pg_temp.t_eq(pg_temp.bal('loss_on_asset_sale'), 23983.56, 'loss on scrapping debited');
+
+-- land: no depreciation, gain = sale - cost
+SELECT accounting_dispose_asset('LAND-1', '2025-10-15', 600000, 'bank');
+SELECT pg_temp.t_eq(pg_temp.bal('gain_on_asset_sale'), -2928.76 - 100000, 'gain on land');
+
+-- the year's run after the disposals skips the disposed assets
+SELECT accounting_run_depreciation('2025-26');
+SELECT pg_temp.t_eq((SELECT total_depreciation FROM accounting_depreciation_runs WHERE fy_label = '2025-26'), 2400, 'FY 2025-26 run covers only COMP-3');
+SELECT pg_temp.t_expect($$SELECT accounting_dispose_asset('COMP-3', '2025-12-01', 100)$$, 'BK009', 'disposal inside a year already run is refused');
+SELECT pg_temp.t_expect($$SELECT accounting_reverse_depreciation_run('2024-25')$$, 'BK010', 'earlier run blocked while a later run is active');
+SELECT accounting_reverse_depreciation_run('2025-26');
+SELECT pg_temp.t_expect($$SELECT accounting_reverse_depreciation_run('2024-25')$$, 'BK010', 'a run whose figures a later disposal used cannot be reversed');
+SELECT pg_temp.t_eqt((accounting_dispose_asset('COMP-3', '2025-12-01', 100)::JSONB)->>'status', 'disposed', 'after reversing the year, the disposal works');
+SELECT pg_temp.t_eq((SELECT depreciation FROM accounting_asset_depreciation d JOIN accounting_assets a ON a.id = d.asset_id WHERE a.asset_code = 'COMP-3' AND d.kind = 'disposal'),
+                    1610.96, 'COMP-3 part year 245/365 days (6,000 x 40% x 245/365)');
+
+-- an asset held in a tenant fixed-asset ledger is removed from THAT ledger on disposal
+SELECT accounting_create_account('FA-VEH', 'Vehicles', 'asset', 'fixed_asset');
+SELECT accounting_add_asset('BIKE-1', 'Delivery bike', 'TWO_WHEELER', '2026-01-10', '2026-01-10', 80000, NULL, NULL, NULL, 'NONE', NULL, NULL, NULL, 'bank',
+                       0, NULL, 'u1', 'FA-VEH');
+SELECT pg_temp.t_eq(pg_temp.bal('FA-VEH'), 80000, 'bike posted to the tenant vehicles ledger');
+SELECT accounting_dispose_asset(' BIKE-1 ', '2026-02-10', 85000, 'bank');
+SELECT pg_temp.t_eq(pg_temp.bal('FA-VEH'), 0, 'disposal credits the asset''s own ledger (code trimmed)');
+SELECT pg_temp.t_eq(pg_temp.bal('gain_on_asset_sale'), -2928.76 - 100000 - 5000, 'gain on the bike');
+
+-- the register and the books agree
+SELECT pg_temp.t_eq((SELECT count(*) FROM accounting_asset_register('2026-03-31', false)), 0, 'no active assets left');
+SELECT pg_temp.t_eq(pg_temp.bal('fixed_assets'), 0, 'fixed assets account empty');
+SELECT pg_temp.t_eq(pg_temp.bal('accumulated_depreciation'), 0, 'accumulated depreciation empty');
+SELECT pg_temp.t_eq((SELECT amount FROM accounting_balance_sheet('2026-03-31') WHERE account_code = 'total_assets')
+                  - (SELECT amount FROM accounting_balance_sheet('2026-03-31') WHERE account_code = 'total_liabilities_and_equity'), 0, 'balance sheet balances');
+SELECT pg_temp.t_assert(pg_temp.all_balanced(), 'every stored entry is balanced');
+\echo 'ALL TEST 07 ASSERTIONS PASSED'

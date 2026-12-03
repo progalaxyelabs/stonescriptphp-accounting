@@ -1,0 +1,56 @@
+#!/usr/bin/env php
+<?php
+
+declare(strict_types=1);
+
+/*
+ * accounting-stage-tenant-schema <app tenant postgresql dir> [--dry-run] [--force]
+ *
+ * Copies the stonescriptphp-accounting tenant schema into an app, e.g.
+ *   vendor/bin/accounting-stage-tenant-schema src/postgresql/tenant/postgresql
+ * then deploy as usual: php stone gateway:migrate-tenant --database-id=<uuid> (each live tenant).
+ * Run it again after every `composer update progalaxyelabs/stonescriptphp-accounting` and commit the result,
+ * including the .accounting-staged.json manifest it keeps in that directory.
+ * --force replaces same-named files the stager did not write (only after checking they are not app files).
+ */
+
+foreach ([__DIR__ . '/../vendor/autoload.php', __DIR__ . '/../../../autoload.php'] as $autoload) {
+    if (is_file($autoload)) {
+        require $autoload;
+        break;
+    }
+}
+if (!class_exists(\StoneScriptAccounting\SchemaStager::class)) {
+    require __DIR__ . '/../src/Php/SchemaStager.php';
+}
+
+$args = array_slice($argv, 1);
+$dryRun = in_array('--dry-run', $args, true);
+$force = in_array('--force', $args, true);
+$paths = array_values(array_filter($args, static fn (string $a): bool => !str_starts_with($a, '--')));
+if (count($paths) !== 1) {
+    fwrite(STDERR, "usage: accounting-stage-tenant-schema <app tenant postgresql dir> [--dry-run] [--force]\n");
+    exit(2);
+}
+
+try {
+    $result = (new \StoneScriptAccounting\SchemaStager(dirname(__DIR__)))->stage($paths[0], $dryRun, $force);
+} catch (\Throwable $e) {
+    fwrite(STDERR, 'accounting-stage-tenant-schema: ' . $e->getMessage() . "\n");
+    exit(1);
+}
+
+printf("%s%d created, %d updated, %d unchanged\n", $dryRun ? '[dry run] ' : '',
+    count($result['created']), count($result['updated']), count($result['unchanged']));
+foreach (['created', 'updated'] as $kind) {
+    foreach ($result[$kind] as $file) {
+        echo "  {$kind}: {$file}\n";
+    }
+}
+foreach ($result['tables_changed'] as $file) {
+    echo "  WARNING table changed: {$file} - the gateway does NOT alter existing tables; existing tenants need the package's migration for this change\n";
+}
+foreach ($result['stale'] as $file) {
+    echo "  STALE (no longer shipped, left in place - review): {$file}\n";
+}
+exit(0);

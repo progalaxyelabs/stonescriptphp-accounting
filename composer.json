@@ -1,0 +1,79 @@
+{
+    "name": "progalaxyelabs/stonescriptphp-accounting",
+    "description": "Double-entry accounting and a fixed-asset register for StoneScriptPHP apps: chart of accounts (Indian small-business template with GST ledgers), an immutable balanced journal, idempotent posting functions for sales, credit notes, purchases, expenses, receipts and payments, cash/bank/day books, trial balance, profit and loss, balance sheet, and assets with WDV/SLM depreciation and disposal. All logic lives in PostgreSQL functions deployed per tenant database through the StoneScriptDB Gateway; PHP only stages the schema.",
+    "type": "library",
+    "version": "0.1.0",
+    "license": "MIT",
+    "keywords": [
+        "stonescriptphp",
+        "accounting",
+        "double-entry",
+        "bookkeeping",
+        "ledger",
+        "trial-balance",
+        "balance-sheet",
+        "fixed-assets",
+        "depreciation",
+        "gst",
+        "india",
+        "postgresql"
+    ],
+    "homepage": "https://stonescriptphp.org",
+    "support": {
+        "issues": "https://github.com/progalaxyelabs/stonescriptphp-accounting/issues",
+        "source": "https://github.com/progalaxyelabs/stonescriptphp-accounting"
+    },
+    "authors": [
+        {
+            "name": "StoneScriptPHP Team",
+            "email": "hello@stonescriptphp.org",
+            "homepage": "https://stonescriptphp.org"
+        }
+    ],
+    "require": {
+        "php": "^8.2"
+    },
+    "require-dev": {
+        "phpunit/phpunit": "^11.0"
+    },
+    "suggest": {
+        "progalaxyelabs/stonescriptphp": "^16.0 - the app framework whose `php stone gateway:migrate-tenant` deploys the staged schema. This package itself has no runtime PHP dependency."
+    },
+    "autoload": {
+        "psr-4": {
+            "StoneScriptAccounting\\": "src/Php/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "StoneScriptAccounting\\Tests\\": "tests/"
+        }
+    },
+    "bin": [
+        "bin/accounting-stage-tenant-schema"
+    ],
+    "scripts": {
+        "test": "phpunit",
+        "test:sql": "bash tests/run-sql-tests.sh"
+    },
+    "config": {
+        "sort-packages": true,
+        "optimize-autoloader": true,
+        "preferred-install": "dist"
+    },
+    "archive": {
+        "exclude": [
+            "/tests",
+            "/.github",
+            "/.git",
+            "/.env",
+            "/.env.*",
+            "*.log",
+            "/vendor",
+            "/.phpunit.cache",
+            "/.run-php"
+        ]
+    },
+    "minimum-stability": "stable",
+    "prefer-stable": true
+}
